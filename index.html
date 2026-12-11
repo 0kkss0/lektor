@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Lektor</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Lektor">
+<meta name="theme-color" content="#101418">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="icon" href="icon-192.png">
+<style>
+:root{color-scheme:dark;--bg:#101418;--card:#1a2027;--line:#2a323b;--ink:#f3f1ec;--mute:#9aa4ae;--acc:#ff6b4a;--acc2:#ffb199}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+*{box-sizing:border-box;min-width:0;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;overflow-x:clip}
+body{padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);min-height:100vh}
+button,select,input{font:inherit;color:inherit}
+button{cursor:pointer;border:0;background:none}
+:focus-visible{outline:3px solid var(--acc2);outline-offset:2px}
+.view{max-width:720px;margin:0 auto;padding:16px 18px 40px}
+.hidden{display:none!important}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 0 18px}
+h1{font-size:34px;line-height:1.05;margin:0;letter-spacing:-.5px}
+h1 span{color:var(--acc)}
+.icon-btn{width:48px;height:48px;flex:none;border-radius:24px;display:grid;place-items:center;background:var(--card)}
+.icon-btn svg{width:24px;height:24px}
+</style>
+</head>
+<body>
+
+<section id="lib" class="view">
+<style>
+.add{display:flex;align-items:center;justify-content:center;gap:12px;width:100%;min-height:96px;border-radius:22px;background:var(--acc);color:#1b0d08;font-size:22px;font-weight:700;margin-bottom:18px;cursor:pointer}
+.add svg{width:30px;height:30px}
+.banner{background:#2b1d17;border:1px solid #5a3426;border-radius:16px;padding:14px 16px;margin-bottom:16px;font-size:15px}
+.banner b{color:var(--acc2)}
+.banner button{color:var(--acc);font-weight:700;padding:8px 0 0;display:block;min-height:44px}
+.book{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 12px;align-items:center;background:var(--card);border-radius:18px;padding:16px;margin-bottom:12px;cursor:pointer}
+.book .t{font-weight:700;font-size:18px;line-height:1.25;overflow-wrap:anywhere}
+.book .m{color:var(--mute);font-size:14px}
+.book .bar{grid-column:1/-1;height:6px;background:var(--line);border-radius:3px;overflow:hidden}
+.book .bar i{display:block;height:100%;background:var(--acc)}
+.book .del{grid-row:1/3;grid-column:2;color:var(--mute);width:44px;height:44px;border-radius:22px;font-size:22px}
+.lang{display:inline-block;font-size:12px;font-weight:700;padding:1px 8px;border-radius:8px;background:var(--line);color:var(--ink);margin-right:6px}
+.empty{color:var(--mute);text-align:center;padding:30px 10px;font-size:15px}
+.busy{background:var(--card);border-radius:18px;padding:18px;margin-bottom:12px}
+.busy .bar{height:8px;background:var(--line);border-radius:4px;overflow:hidden;margin-top:10px}
+.busy .bar i{display:block;height:100%;width:0;background:var(--acc)}
+</style>
+<header>
+  <h1>Lek<span>tor</span></h1>
+  <button class="icon-btn" id="openSet" aria-label="Settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/></svg></button>
+</header>
+<div id="keyBanner" class="banner hidden"><b>Natural voice not set up yet.</b> Books play with the iPhone voice until you add your Google key. The iPhone voice stops when the screen locks.<button id="bannerSet">Add Google key</button></div>
+<label class="add" for="file"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>Add PDF</label>
+<input id="file" type="file" accept="application/pdf,.pdf" class="hidden">
+<div id="busy" class="busy hidden"><div id="busyT">Reading PDF…</div><div class="bar"><i id="busyBar"></i></div></div>
+<div id="books"></div>
+</section>
+
+<section id="player" class="view hidden">
+<style>
+#player header{padding-bottom:6px}
+.ptitle{font-size:19px;font-weight:700;line-height:1.25;text-align:center;flex:1;overflow-wrap:anywhere}
+.pmeta{text-align:center;color:var(--mute);font-size:14px;margin-bottom:12px}
+.text{background:var(--card);border-radius:18px;padding:18px;height:36vh;min-height:180px;overflow-y:auto;font-size:18px;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere}
+.status{min-height:24px;text-align:center;font-size:15px;color:var(--acc2);margin:10px 0 2px}
+.seek{width:100%;margin:6px 0 0;accent-color:var(--acc);height:32px}
+.ctr{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));align-items:center;justify-items:center;margin:6px 0 14px}
+.ctr button{width:64px;height:64px;border-radius:32px;display:grid;place-items:center;position:relative}
+.ctr button svg{width:34px;height:34px}
+.ctr small{position:absolute;font-size:11px;font-weight:800;top:25px}
+.ctr #play{width:104px;height:104px;border-radius:52px;background:var(--acc);color:#1b0d08}
+.ctr #play svg{width:50px;height:50px}
+.chips{display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
+.chip{min-height:44px;padding:0 14px;border-radius:22px;background:var(--card);font-size:15px;font-weight:600}
+.chip.on{background:var(--ink);color:var(--bg)}
+.vrow{display:flex;justify-content:center;gap:8px;margin-top:12px;flex-wrap:wrap}
+</style>
+<header>
+  <button class="icon-btn" id="back" aria-label="Library"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M15 5l-7 7 7 7"/></svg></button>
+  <div class="ptitle" id="pTitle"></div>
+  <button class="icon-btn" id="openSet2" aria-label="Settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/></svg></button>
+</header>
+<div class="pmeta" id="pMeta"></div>
+<div class="text" id="pText"></div>
+<div class="status" id="pStatus" aria-live="polite"></div>
+<input class="seek" id="seek" type="range" min="0" max="0" value="0" aria-label="Position in book">
+<div class="ctr">
+  <button id="b15" aria-label="Back 15 seconds"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3.5 12a8.5 8.5 0 1 0 2.8-6.3L3.5 8.2"/><path d="M3.5 3.5v4.7h4.7"/></svg><small>15</small></button>
+  <button id="prev" aria-label="Previous section"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M6 5h2v14H6zM20 5v14L9 12z"/></svg></button>
+  <button id="play" aria-label="Play"><svg id="icoPlay" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg><svg id="icoPause" class="hidden" viewBox="0 0 24 24" fill="currentColor"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg></button>
+  <button id="next" aria-label="Next section"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M16 5h2v14h-2zM4 5v14l11-7z"/></svg></button>
+  <button id="f30" aria-label="Forward 30 seconds"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M20.5 12a8.5 8.5 0 1 1-2.8-6.3l2.8 2.5"/><path d="M20.5 3.5v4.7h-4.7"/></svg><small>30</small></button>
+</div>
+<div class="chips" id="speeds"></div>
+<div class="vrow"><button class="chip" id="langChip"></button><button class="chip" id="voiceChip"></button></div>
+</section>
+
+<dialog id="set">
+<style>
+dialog{border:0;border-radius:22px;background:var(--card);color:var(--ink);width:min(560px,94vw);max-height:88vh;padding:20px}
+dialog::backdrop{background:#000a}
+dialog h2{margin:0 0 6px;font-size:24px}
+dialog label{display:block;font-size:14px;color:var(--mute);margin:16px 0 6px}
+dialog input,dialog select{width:100%;min-height:48px;border-radius:12px;border:1px solid var(--line);background:var(--bg);padding:0 12px;font-size:16px}
+.row{display:flex;gap:8px}
+.row select,.row input{flex:1}
+.btn{min-height:48px;padding:0 16px;border-radius:12px;background:var(--line);font-weight:700;font-size:15px;flex:none}
+.btn.pri{background:var(--acc);color:#1b0d08}
+.note{font-size:13px;color:var(--mute);margin-top:6px}
+.use{font-size:15px}
+.foot{display:flex;justify-content:space-between;gap:8px;margin-top:22px;flex-wrap:wrap}
+</style>
+<h2>Settings</h2>
+<label for="key">Google Cloud API key (natural HD voices)</label>
+<div class="row"><input id="key" type="password" autocomplete="off" placeholder="Paste key here"><button class="btn" id="testKey">Test</button></div>
+<div class="note" id="keyNote">Stored only on this phone.</div>
+<label for="vEn">English voice</label>
+<div class="row"><select id="vEn"></select><button class="btn" data-prev="en" aria-label="Preview English voice">▶</button></div>
+<label for="vPl">Polish voice</label>
+<div class="row"><select id="vPl"></select><button class="btn" data-prev="pl" aria-label="Preview Polish voice">▶</button></div>
+<label for="ahead">Prepare ahead (for tunnels and dead zones)</label>
+<select id="ahead"><option value="2">About 4 minutes</option><option value="4">About 8 minutes</option><option value="8">About 16 minutes</option></select>
+<label>Google characters used this month (counted on this phone)</label>
+<div class="use" id="usage"></div>
+<div class="note">Google gives 1,000,000 HD characters a month free (roughly 2 books). Lektor stops and asks before going past that.</div>
+<div class="foot"><button class="btn" id="clearCache">Clear saved audio</button><button class="btn pri" id="closeSet">Done</button></div>
+</dialog>
+
+<dialog id="ask">
+<h2 id="askT"></h2>
+<p id="askB" style="color:var(--mute)"></p>
+<div class="foot"><button class="btn" id="askNo"></button><button class="btn pri" id="askYes"></button></div>
+</dialog>
+
+<audio id="audio" preload="auto" playsinline></audio>
+<script src="vendor/pdf.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
