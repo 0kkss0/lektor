@@ -7,7 +7,8 @@
 const $ = s => document.querySelector(s);
 const API = 'https://texttospeech.googleapis.com/v1';
 const FREE = 1000000;
-const CHUNK = 1800;            // characters per spoken section (about 2 minutes)
+const CHUNK = 1000;            // characters per spoken section (about 70 seconds)
+const FIRST = 380;             // the first section of a chapter is short, so playback starts within seconds
 const SPEEDS = [0.9, 1, 1.1, 1.25, 1.5, 1.75, 2];
 const PREF = ['Charon', 'Algieba', 'Iapetus', 'Orus', 'Achird', 'Enceladus', 'Kore', 'Aoede'];
 const SAMPLE = {
@@ -46,7 +47,7 @@ const set = {
   get key() { return ls.get('key', ''); },
   get voices() { return ls.get('voices', { en: '', pl: '' }); },
   get engine() { return ls.get('engine', 'gemini'); },
-  get gmodel() { return ls.get('gmodel', 'gemini-2.5-pro-tts'); },
+  get gmodel() { return ls.get('gmodel', 'gemini-3.1-flash-tts-preview'); },
   get gvoices() { return ls.get('gvoices', { en: 'Algieba', pl: 'Algieba' }); },
   get speed() { return ls.get('speed', 1); },
   get ahead() { return ls.get('ahead', 4); }
@@ -84,9 +85,12 @@ const acache = {
 };
 async function trimCache(keepPrefix) {
   const keys = await acache.keys();
-  if (keys.length <= 60) return;
+  const MAX = 120;
+  if (keys.length <= MAX) return;
   const others = keys.filter(k => !String(k).startsWith(keepPrefix));
-  for (const k of others.slice(0, keys.length - 60)) await acache.del(k);
+  const behind = keys.filter(k => String(k).startsWith(keepPrefix) && +String(k).split(':')[1] < (P.i || 0) - 3)
+    .sort((x, y) => +String(x).split(':')[1] - +String(y).split(':')[1]);
+  for (const k of [...others, ...behind].slice(0, keys.length - MAX)) await acache.del(k);
 }
 
 /* ---------- PDF to clean text ---------- */
@@ -244,12 +248,13 @@ function detectLang(paras) {
 }
 
 function chunkify(paras, chapterPages = new Set()) {
-  const out = []; let cur = null; let lastP = 0;
-  const push = () => { if (cur && cur.t.trim()) out.push(cur); cur = null; };
+  const out = []; let cur = null; let lastP = 0; let first = true;
+  const push = () => { if (cur && cur.t.trim()) { out.push(cur); first = false; } cur = null; };
+  const chapterBreak = () => { push(); first = true; };
   const split = t => t.split(/(?<=[.!?…]["”»)\]’]*)\s+/u);
   for (const para of paras) {
-    if (para.p !== lastP && chapterPages.has(para.p)) push(); // a chapter in the bookmarks starts a new section
-    else if (para.h && cur && cur.t.length > 300) push(); // a big heading starts a new section
+    if (para.p !== lastP && chapterPages.has(para.p)) chapterBreak(); // a chapter in the bookmarks starts a new section
+    else if (para.h && cur && cur.t.length > 300) chapterBreak(); // a big heading starts a new section
     lastP = para.p;
     let sents = split(para.t).map(s => s.trim()).filter(Boolean);
     sents = sents.flatMap(s => {
@@ -263,7 +268,7 @@ function chunkify(paras, chapterPages = new Set()) {
       return parts;
     });
     sents.forEach((s, i) => {
-      if (cur && cur.t.length + s.length + 2 > CHUNK) push();
+      if (cur && cur.t.length + s.length + 2 > (first ? FIRST : CHUNK)) push();
       if (!cur) cur = { t: s, p: para.p };
       else cur.t += (i === 0 ? '\n\n' : ' ') + s;
     });
@@ -273,7 +278,7 @@ function chunkify(paras, chapterPages = new Set()) {
   const merged = [];
   for (const c of out) {
     const last = merged[merged.length - 1];
-    if (last && last.t.length < 200 && last.t.length + c.t.length + 2 <= CHUNK && !(chapterPages.has(c.p) && c.p !== last.p)) last.t += '\n\n' + c.t;
+    if (last && last.t.length < 200 && last.t.length + c.t.length + 2 <= 600 && !(chapterPages.has(c.p) && c.p !== last.p)) last.t += '\n\n' + c.t;
     else merged.push({ ...c });
   }
   return merged;
@@ -331,7 +336,7 @@ function b64ToBlob(b64, type) {
 function addUsage(n) { const k = 'use:' + month(); ls.set(k, ls.get(k, 0) + n); }
 const usage = () => ls.get('use:' + month(), 0);
 // estimated Google cost in USD this month (Gemini Pro ≈ $1.80, Flash ≈ $0.90 per hour of audio; HD free up to 1M characters)
-const RATE = { 'gemini-2.5-pro-tts': 33e-6, 'gemini-2.5-flash-tts': 17e-6 };
+const RATE = { 'gemini-2.5-pro-tts': 33e-6, 'gemini-2.5-flash-tts': 17e-6, 'gemini-3.1-flash-tts-preview': 17e-6 };
 function addCost(usd) { const k = 'cost:' + month(); ls.set(k, ls.get(k, 0) + usd); }
 const cost = () => ls.get('cost:' + month(), 0);
 
@@ -341,7 +346,7 @@ let gemFail = ls.get('gfail', '');
 let routeAFail = ls.get('gfailA', '');
 const useGemini = () => set.engine === 'gemini' && !gemFail;
 function voiceLabel(lang) {
-  if (useGemini()) return 'Narrator ' + set.gvoices[lang] + (set.gmodel.includes('pro') ? '' : ' (fast)');
+  if (useGemini()) return 'Narrator ' + set.gvoices[lang];
   return label(voiceFor(lang).name);
 }
 function voiceId(lang) { return useGemini() ? `${set.gmodel}/${set.gvoices[lang]}` : voiceFor(lang).name; }
@@ -399,22 +404,24 @@ async function synthStudio(text, lang, model) {
   const part = j.candidates && j.candidates[0] && j.candidates[0].content && (j.candidates[0].content.parts || []).find(p => p.inlineData);
   if (!part) throw Object.assign(new Error('No audio returned'), { code: 400 });
   const m = /rate=(\d+)/.exec(part.inlineData.mimeType || ''); 
-  addCost(text.length * (model.includes('pro') ? 33e-6 : 17e-6));
+  addCost(text.length * (model.includes('2.5-pro') ? 33e-6 : 17e-6));
   return pcmToWav(part.inlineData.data, m ? +m[1] : 24000);
 }
 const refused = err => err.code === 400 || err.code === 401 || err.code === 403 || err.code === 404 || err.code === 'nokey';
 async function narrate(text, lang) {
-  const pref = set.gmodel.includes('pro');
+  const A = ['gemini-3.1-flash-tts-preview', 'gemini-2.5-pro-tts', 'gemini-2.5-flash-tts'];
+  const orderA = [set.gmodel, ...A.filter(m => m !== set.gmodel)];
   let last;
   if (!routeAFail) {
-    for (const m of pref ? ['gemini-2.5-pro-tts', 'gemini-2.5-flash-tts'] : ['gemini-2.5-flash-tts', 'gemini-2.5-pro-tts']) {
-      try { return await synthGemini(text, lang, m); }
+    for (const m of orderA) {
+      try { const blob = await synthGemini(text, lang, m); if (m !== set.gmodel) ls.set('gmodel', m); return blob; }
       catch (err) { last = err; if (!refused(err)) throw err; }
     }
     routeAFail = String(last && last.message); ls.set('gfailA', routeAFail);
   }
   if (ls.get('gkey', '')) {
-    for (const m of pref ? ['gemini-2.5-pro-preview-tts', 'gemini-3.1-flash-tts-preview', 'gemini-2.5-flash-preview-tts'] : ['gemini-3.1-flash-tts-preview', 'gemini-2.5-flash-preview-tts', 'gemini-2.5-pro-preview-tts']) {
+    const B = set.gmodel.includes('2.5-pro') ? ['gemini-2.5-pro-preview-tts', 'gemini-3.1-flash-tts-preview', 'gemini-2.5-flash-preview-tts'] : ['gemini-3.1-flash-tts-preview', 'gemini-2.5-pro-preview-tts', 'gemini-2.5-flash-preview-tts'];
+    for (const m of B) {
       try { return await synthStudio(text, lang, m); }
       catch (err) { last = err; if (!refused(err)) throw err; }
     }
@@ -597,13 +604,16 @@ function prefetch() {
   if (P.engine !== 'google' || !P.book) return;
   const n = P.book.chunks.length;
   // one after another, so the next section is always ready first
-  (async () => {
-    const start = P.i, book = P.book;
-    for (let j = 1; j <= set.ahead && start + j < n; j++) {
-      if (P.book !== book) return;
-      try { await getUrl(start + j); } catch { return; }
+  const start = P.i, book = P.book, todo = [];
+  for (let j = 1; j <= set.ahead * 2 && start + j < n; j++) todo.push(start + j); // sections are ~70 s, so ahead*2
+  const worker = async () => {
+    while (todo.length) {
+      if (P.book !== book || P.i - start > 3) return;
+      const k = todo.shift();
+      try { await getUrl(k); } catch { return; }
     }
-  })();
+  };
+  worker(); setTimeout(worker, 400); // two requests at a time keeps well ahead of playback
   for (const k of [...P.urls.keys()]) if (k < P.i - 2) { URL.revokeObjectURL(P.urls.get(k)); P.urls.delete(k); }
 }
 

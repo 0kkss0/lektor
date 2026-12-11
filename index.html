@@ -125,7 +125,7 @@ dialog input,dialog select{width:100%;min-height:48px;border-radius:12px;border:
 <label for="eng">Voice style</label>
 <select id="eng"><option value="gemini">Narrator: performs the book like an audiobook (best)</option><option value="chirp">HD voice: plain reading</option></select>
 <div id="gmodelRow"><label for="gmodel">Narrator quality</label>
-<select id="gmodel"><option value="gemini-2.5-pro-tts">Best: most expressive (first part takes ~20–40 s)</option><option value="gemini-2.5-flash-tts">Fast: starts quicker, slightly less expressive</option></select></div>
+<select id="gmodel"><option value="gemini-3.1-flash-tts-preview">Newest Gemini 3.1 narrator (recommended)</option><option value="gemini-2.5-pro-tts">Gemini 2.5 Pro: very expressive, slower to start</option><option value="gemini-2.5-flash-tts">Gemini 2.5 Flash: fast</option></select></div>
 <div id="gstate" class="banner hidden" style="margin-top:12px;font-size:14px"><span id="gstateT"></span><br><b>Fix (2 min):</b> open <b>aistudio.google.com/apikey</b> on any device, tap <i>Create API key</i>, choose your project “My First Project”, copy the key and paste it in the box below. Then tap <i>Try narrator again</i>.
 <input id="gkey" type="password" autocomplete="off" placeholder="Gemini API key (AI Studio)" style="margin-top:10px">
 <button id="gretry">Try narrator again</button></div>
