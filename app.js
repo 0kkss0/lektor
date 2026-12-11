@@ -222,11 +222,21 @@ const JUNK = /^(cover|image|title( page)?|copyright|dedication|epigraph|contents
 const MAIN = /^(introduction|preface|foreword|prologue|prolog|author'?s note|chapter\s*(1|one|i)\b|part\s*(1|one|i)\b|1[.:\s]|wstęp|wprowadzenie|przedmowa|słowo wstępne|rozdział\s*(1|i|pierwszy)\b|część\s*(1|i|pierwsza)\b)/i;
 function chapters(toc, chunks) {
   const idx = page => { let i = chunks.findIndex(c => c.p >= page); return i < 0 ? chunks.length - 1 : i; };
-  const list = toc.map(c => ({ t: c.t, i: idx(c.page), lvl: c.lvl, junk: JUNK.test(c.t) }));
+  const calm = t => { const L = t.replace(/[^\p{L}]/gu, ''); return L.length > 3 && L === L.toUpperCase() ? t.toLowerCase().replace(/(^|[\s:—–-])(\p{L})/gu, (m, a, c) => a + c.toUpperCase()) : t; };
+  const list = toc.map(c => ({ t: calm(c.t), i: idx(c.page), lvl: c.lvl, junk: JUNK.test(c.t) }));
   let start = 0;
-  const main = list.find(c => MAIN.test(c.t));
-  if (main) start = main.i;
-  else { const firstReal = list.find(c => !c.junk); if (firstReal && list.some(c => c.junk)) start = firstReal.i; }
+  if (list.length) {
+    // begin at the first real chapter after cover, copyright, contents and similar pages
+    const firstReal = list.find(c => !c.junk);
+    if (firstReal && list.some(c => c.junk && c.i <= firstReal.i)) start = firstReal.i;
+  } else {
+    // no bookmarks: if the opening pages look like front matter, jump to the first "Introduction"/"Chapter 1"
+    const head = chunks.slice(0, Math.max(3, Math.ceil(chunks.length * 0.08)));
+    if (head.some(c => /copyright|isbn|all rights reserved|wszelkie prawa/i.test(c.t))) {
+      const k = head.findIndex((c, i) => i > 0 && MAIN.test(c.t.trim()) && !/contents|spis treści/i.test(c.t.slice(0, 200)));
+      if (k > 0) start = k;
+    }
+  }
   if (start > chunks.length * 0.3) start = 0; // never skip a big part of the book by mistake
   return { toc: list, start };
 }
