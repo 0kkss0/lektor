@@ -1,5 +1,6 @@
 /* Lektor: drop in a PDF, hear it read aloud (English or Polish).
-   Natural voice: Google Cloud Text-to-Speech (Chirp 3 HD) with the user's own key.
+   Voice: Google Gemini-TTS narrator (directed like an audiobook narrator) with the user's own key,
+   falling back to Google Chirp 3 HD.
    Fallback: the iPhone's built-in voice. Everything is stored on the phone. */
 {
 'use strict';
@@ -10,8 +11,25 @@ const CHUNK = 1800;            // characters per spoken section (about 2 minutes
 const SPEEDS = [0.9, 1, 1.1, 1.25, 1.5, 1.75, 2];
 const PREF = ['Charon', 'Algieba', 'Iapetus', 'Orus', 'Achird', 'Enceladus', 'Kore', 'Aoede'];
 const SAMPLE = {
-  en: 'Hello. This is how your books will sound in the car. Sit back, and enjoy the story.',
-  pl: 'Dzień dobry. Tak będą brzmiały Twoje książki w samochodzie. Usiądź wygodnie i posłuchaj.'
+  en: 'The morning was cold, and the road ran straight toward the mountains. "Are you sure about this?" she asked quietly. He didn\'t answer. He just smiled, and kept driving.',
+  pl: 'Poranek był chłodny, a droga biegła prosto w stronę gór. — Jesteś tego pewien? — zapytała cicho. Nie odpowiedział. Tylko się uśmiechnął i jechał dalej.'
+};
+/* Gemini narrator: an expressive voice that takes acting directions */
+const GEMINI_VOICES = [
+  ['Algieba', 'smooth, male'], ['Sadaltager', 'knowledgeable, male'], ['Charon', 'informative, male'], ['Gacrux', 'mature, female'],
+  ['Achird', 'friendly, male'], ['Iapetus', 'clear, male'], ['Umbriel', 'easy-going, male'], ['Orus', 'firm, male'],
+  ['Sulafat', 'warm, female'], ['Vindemiatrix', 'gentle, female'], ['Achernar', 'soft, female'], ['Aoede', 'breezy, female'],
+  ['Kore', 'firm, female'], ['Despina', 'smooth, female'], ['Leda', 'youthful, female'], ['Callirrhoe', 'easy-going, female']
+];
+const NARRATOR = {
+  en: 'You are an award-winning audiobook narrator recording an unabridged audiobook. Read the text exactly as written, word for word: never skip, add, summarise or comment. ' +
+    'Perform it the way the best narrators do: warm, intimate and fully engaged, as if telling it to one listener on a long drive. Let the meaning drive your delivery: vary pace, pitch and energy naturally, ' +
+    'slow down for important or emotional moments, build tension where the story builds, give dialogue a light, believable touch of character, and pause naturally between paragraphs. ' +
+    'For non-fiction, sound like a passionate expert explaining something fascinating to a friend. Never sound flat, robotic or like a news reader.',
+  pl: 'Jesteś nagradzanym lektorem audiobooków i nagrywasz pełną, nieskróconą wersję książki. Czytaj tekst dokładnie tak, jak jest napisany, słowo w słowo: niczego nie pomijaj, nie dodawaj, nie streszczaj i nie komentuj. ' +
+    'Czytaj tak jak najlepsi polscy lektorzy: ciepło, blisko i z pełnym zaangażowaniem, jakbyś opowiadał jednej osobie podczas długiej jazdy samochodem. Niech sens tekstu prowadzi interpretację: naturalnie zmieniaj tempo, wysokość głosu i energię, ' +
+    'zwalniaj w ważnych i emocjonalnych momentach, buduj napięcie, nadaj dialogom lekki, wiarygodny charakter postaci i rób naturalne pauzy między akapitami. ' +
+    'W literaturze faktu brzmij jak zafascynowany ekspert, który opowiada coś ciekawego przyjacielowi. Nigdy nie brzmij płasko, mechanicznie ani jak prezenter wiadomości. Mów naturalną, poprawną polszczyzną.'
 };
 if (window.pdfjsLib) pdfjsLib.GlobalWorkerOptions.workerSrc = 'vendor/pdf.worker.min.js';
 
@@ -27,6 +45,9 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const set = {
   get key() { return ls.get('key', ''); },
   get voices() { return ls.get('voices', { en: '', pl: '' }); },
+  get engine() { return ls.get('engine', 'gemini'); },
+  get gmodel() { return ls.get('gmodel', 'gemini-2.5-pro-tts'); },
+  get gvoices() { return ls.get('gvoices', { en: 'Algieba', pl: 'Algieba' }); },
   get speed() { return ls.get('speed', 1); },
   get ahead() { return ls.get('ahead', 4); }
 };
@@ -96,13 +117,31 @@ async function extract(file, prog) {
   }
   let title = '';
   try { const m = await pdf.getMetadata(); title = (m.info && m.info.Title || '').trim(); } catch {}
-  return { pages, title };
+  // chapters from the PDF's own bookmarks
+  const toc = [];
+  try {
+    const walk = async (items, lvl) => {
+      for (const it of items || []) {
+        let page = null;
+        try {
+          const dest = typeof it.dest === 'string' ? await pdf.getDestination(it.dest) : it.dest;
+          if (dest && dest[0]) page = (typeof dest[0] === 'number' ? dest[0] : await pdf.getPageIndex(dest[0])) + 1;
+        } catch {}
+        const t = String(it.title || '').normalize('NFKC').replace(/\s+/g, ' ').trim();
+        if (page && t) toc.push({ t, page, lvl });
+        if (it.items && it.items.length && lvl < 4) await walk(it.items, lvl + 1);
+      }
+    };
+    await walk(await pdf.getOutline(), 1);
+  } catch {}
+  return { pages, title, toc };
 }
 
 function median(a) { if (!a.length) return 0; const s = [...a].sort((p, q) => p - q); return s[Math.floor(s.length / 2)]; }
 function pct(a, p) { if (!a.length) return 0; const s = [...a].sort((x, y) => x - y); return s[Math.min(s.length - 1, Math.floor(s.length * p))]; }
 
 function clean(pages) {
+  const DROP = /^[“"‘']?[A-ZĄĆĘŁŃÓŚŹŻ]$/u; // a big decorative first letter ("drop cap") printed on its own
   // 1. drop running headers, footers and page numbers
   const norm = s => s.toLowerCase().replace(/\d+/g, '#').replace(/\s+/g, ' ').trim();
   const freq = new Map();
@@ -111,10 +150,10 @@ function clean(pages) {
     edge.forEach(k => freq.set(k, (freq.get(k) || 0) + 1));
   }
   const thr = Math.max(3, pages.length * 0.25);
-  const isNum = s => s.length < 12 && /^[\s\-–—.|]*([0-9]+|[ivxlcdm]+)[\s\-–—.|]*$/i.test(s);
+  const isNum = s => s.length < 12 && !DROP.test(s) && /^[\s\-–—.|]*([0-9]+|[ivxlcdm]+)[\s\-–—.|]*$/i.test(s);
   const kept = pages.map(pl => pl.filter((l, i) => {
     const edge = i < 2 || i >= pl.length - 2;
-    if (!edge) return true;
+    if (!edge || DROP.test(l.s)) return true;
     if (isNum(l.s)) return false;
     return !(pages.length >= 4 && freq.get(norm(l.s)) >= thr);
   }));
@@ -126,28 +165,72 @@ function clean(pages) {
   }
   const gap = median(gaps) || 14, full = pct(widths, 0.8) || 400, hMed = median(heights) || 10;
   // 3. join lines into paragraphs
-  const paras = []; let cur = null;
+  const paras = []; let cur = null; let drop = null;
   const end = s => /[.!?…:;"”»)]$/.test(s);
   kept.forEach((pl, pi) => {
     const left = median(pl.map(l => l.x));
     pl.forEach((l, i) => {
+      if (DROP.test(l.s)) { drop = { c: l.s, n: 0, y: l.y, h: l.h, pi }; return; }
+      if (drop && (++drop.n > 40 || drop.pi !== pi)) drop = null;
+      let s = l.s;
+      let dropped = false;
+      // the drop cap belongs to the lowercase line printed beside it (same height on the page)
+      if (drop && /^[a-ząćęłńóśźż]/.test(s) && l.y >= drop.y - drop.h * 0.3 && l.y <= drop.y + drop.h * 1.1) { s = drop.c + s; drop = null; dropped = true; }
       const prev = i ? pl[i - 1] : null;
-      const heading = l.h > hMed * 1.25 && l.s.length < 90;
-      let brk = !cur || heading || cur.heading;
-      if (!brk && prev) {
+      const heading = l.h > hMed * 1.25 && s.length < 90;
+      let brk = !cur || heading || cur.heading || dropped;
+      if (!brk && prev && !DROP.test(prev.s)) {
         const g = prev.y - l.y;
         if (g > gap * 1.45 || g < -gap) brk = true;
         else if (end(prev.s) && prev.w < full * 0.8) brk = true;
         else if (end(prev.s) && l.x - left > hMed * 0.9) brk = true;
       }
       if (!brk && !prev && cur && end(cur.t) && l.x - left > hMed * 0.9) brk = true; // indented first line on a new page
-      if (brk) { cur = { t: l.s, p: pi + 1, heading }; paras.push(cur); return; }
-      if (/\p{L}[-­]$/u.test(cur.t) && /^[a-ząćęłńóśźż]/.test(l.s)) cur.t = cur.t.replace(/[-­]$/, '') + l.s;
-      else cur.t += ' ' + l.s;
+      if (brk) { cur = { t: s, p: pi + 1, heading }; paras.push(cur); return; }
+      if (/\p{L}[-­]$/u.test(cur.t) && /^[a-ząćęłńóśźż]/.test(s)) cur.t = cur.t.replace(/[-­]$/, '\u0001') + s; // decided below
+      else cur.t += ' ' + s;
     });
   });
-  return paras.map(p => ({ t: p.t.replace(/­/g, '').replace(/\s+/g, ' ').trim(), p: p.p, h: p.heading }))
+  // 4. words split at line ends: "twenty-|three" keeps its hyphen, "remem-|ber" does not
+  const words = new Set();
+  for (const p of paras) for (const w of p.t.toLowerCase().match(/[\p{L}-]+/gu) || []) words.add(w);
+  const fix = t => t
+    .replace(/(\p{L}+)\u0001(\p{L}+)/gu, (m, x, y) => words.has((x + y).toLowerCase()) || !words.has((x + '-' + y).toLowerCase()) && /[a-z]{3,}/.test(y) && !/^(one|two|three|four|five|six|seven|eight|nine|year|old|based|free|like|term|time)/i.test(y) ? x + y : x + '-' + y)
+    .replace(/­/g, '')
+    .replace(/\s*\[(\*|†|‡|\d{1,3})\]/g, '')            // footnote markers like [*] or [12]
+    .replace(/_{3,}/g, ' … ')                              // fill-in-the-blank lines
+    .replace(/(\d)\. (\d)/g, '$1.$2').replace(/(^|\s)\. (\d)/g, '$1.$2') // ". 340" -> ".340", "3. 21" -> "3.21"
+    .replace(/\s+/g, ' ').trim();
+  // 5. SHOUTED headings read better in normal case
+  const tame = t => {
+    const letters = t.replace(/[^\p{L}]/gu, '');
+    if (letters.length < 4 || letters !== letters.toUpperCase() || t.length > 160) return t;
+    return t.toLowerCase().replace(/(^|[.!?:—–-]\s*|\s)(\p{L})/gu, (m, a, c) => a + c.toUpperCase());
+  };
+  return paras.map(p => ({ t: fix(p.t), p: p.p, h: p.heading }))
+    .map(p => ({ ...p, t: p.t.split(/(?<=\S)\s(?=—\p{Lu}{2,})/u).map(tame).join(' ') }))
+    .map(p => ({ ...p, t: tame(p.t).replace(/(\b\p{Lu}{2,}(?:[\s,’'.-]+\p{Lu}{2,})+\b)/gu, m => tame(m)) }))
     .filter(p => /[\p{L}\p{N}]/u.test(p.t));
+}
+
+// map bookmarks to sections; find where the real book starts (skip cover, copyright, contents...)
+const JUNK = /^(cover|image|title( page)?|copyright|dedication|epigraph|contents|table of contents|also by|praise|spis treści|strona tytułowa|dedykacja|okładka|motto)\b/i;
+const MAIN = /^(introduction|preface|foreword|prologue|prolog|author'?s note|chapter\s*(1|one|i)\b|part\s*(1|one|i)\b|1[.:\s]|wstęp|wprowadzenie|przedmowa|słowo wstępne|rozdział\s*(1|i|pierwszy)\b|część\s*(1|i|pierwsza)\b)/i;
+function chapters(toc, chunks) {
+  const idx = page => { let i = chunks.findIndex(c => c.p >= page); return i < 0 ? chunks.length - 1 : i; };
+  const list = toc.map(c => ({ t: c.t, i: idx(c.page), lvl: c.lvl, junk: JUNK.test(c.t) }));
+  let start = 0;
+  const main = list.find(c => MAIN.test(c.t));
+  if (main) start = main.i;
+  else { const firstReal = list.find(c => !c.junk); if (firstReal && list.some(c => c.junk)) start = firstReal.i; }
+  if (start > chunks.length * 0.3) start = 0; // never skip a big part of the book by mistake
+  return { toc: list, start };
+}
+function chapterAt(b, i) {
+  if (!b.toc || !b.toc.length) return null;
+  let cur = null;
+  for (const c of b.toc) { if (c.i <= i) cur = c; else break; }
+  return cur;
 }
 
 function detectLang(paras) {
@@ -160,12 +243,14 @@ function detectLang(paras) {
   return (dia / words > 0.04 || pl > en) ? 'pl' : 'en';
 }
 
-function chunkify(paras) {
-  const out = []; let cur = null;
+function chunkify(paras, chapterPages = new Set()) {
+  const out = []; let cur = null; let lastP = 0;
   const push = () => { if (cur && cur.t.trim()) out.push(cur); cur = null; };
-  const split = t => t.match(/[^.!?…]+(?:[.!?…]+["”»)\]]*|$)\s*/gu) || [t];
+  const split = t => t.split(/(?<=[.!?…]["”»)\]’]*)\s+/u);
   for (const para of paras) {
-    if (para.h && cur && cur.t.length > 300) push(); // a new chapter starts a new section
+    if (para.p !== lastP && chapterPages.has(para.p)) push(); // a chapter in the bookmarks starts a new section
+    else if (para.h && cur && cur.t.length > 300) push(); // a big heading starts a new section
+    lastP = para.p;
     let sents = split(para.t).map(s => s.trim()).filter(Boolean);
     sents = sents.flatMap(s => {
       if (s.length <= CHUNK) return [s];
@@ -188,7 +273,7 @@ function chunkify(paras) {
   const merged = [];
   for (const c of out) {
     const last = merged[merged.length - 1];
-    if (last && last.t.length < 200 && last.t.length + c.t.length + 2 <= CHUNK) last.t += '\n\n' + c.t;
+    if (last && last.t.length < 200 && last.t.length + c.t.length + 2 <= CHUNK && !(chapterPages.has(c.p) && c.p !== last.p)) last.t += '\n\n' + c.t;
     else merged.push({ ...c });
   }
   return merged;
@@ -199,8 +284,12 @@ let voiceList = ls.get('voiceList', { en: [], pl: [] });
 async function gfetch(path, body) {
   const key = set.key;
   if (!key) throw Object.assign(new Error('No Google key'), { code: 'nokey' });
-  const r = await fetch(API + path + (path.includes('?') ? '&' : '?') + 'key=' + encodeURIComponent(key),
-    body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {});
+  const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 120000);
+  let r;
+  try {
+    r = await fetch(API + path + (path.includes('?') ? '&' : '?') + 'key=' + encodeURIComponent(key),
+      body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: ctl.signal } : { signal: ctl.signal });
+  } finally { clearTimeout(to); }
   if (!r.ok) {
     let msg = 'HTTP ' + r.status;
     try { const j = await r.json(); msg = (j.error && j.error.message) || msg; } catch {}
@@ -241,14 +330,108 @@ function b64ToBlob(b64, type) {
 }
 function addUsage(n) { const k = 'use:' + month(); ls.set(k, ls.get(k, 0) + n); }
 const usage = () => ls.get('use:' + month(), 0);
+// estimated Google cost in USD this month (Gemini Pro ≈ $1.80, Flash ≈ $0.90 per hour of audio; HD free up to 1M characters)
+const RATE = { 'gemini-2.5-pro-tts': 33e-6, 'gemini-2.5-flash-tts': 17e-6 };
+function addCost(usd) { const k = 'cost:' + month(); ls.set(k, ls.get(k, 0) + usd); }
+const cost = () => ls.get('cost:' + month(), 0);
+
+/* Which voice is actually in use: Gemini narrator unless it failed on this phone.
+   Two routes to the narrator: (A) the Cloud Text-to-Speech key, (B) an optional Gemini API key from aistudio.google.com */
+let gemFail = ls.get('gfail', '');
+let routeAFail = ls.get('gfailA', '');
+const useGemini = () => set.engine === 'gemini' && !gemFail;
+function voiceLabel(lang) {
+  if (useGemini()) return 'Narrator ' + set.gvoices[lang] + (set.gmodel.includes('pro') ? '' : ' (fast)');
+  return label(voiceFor(lang).name);
+}
+function voiceId(lang) { return useGemini() ? `${set.gmodel}/${set.gvoices[lang]}` : voiceFor(lang).name; }
 
 let asking = null;
-async function synth(text, lang) {
-  if (usage() + text.length > FREE && ls.get('allowOver', '') !== month()) {
-    asking ||= ask('Free monthly allowance used up', 'This phone has sent about 1,000,000 characters to Google this month. Continuing costs about $30 per further million characters (roughly $1.70 per hour of listening).', 'Continue this month', 'Stop').finally(() => { asking = null; });
+async function guard(chars) {
+  const allowed = ls.get('allowOver', '') === month();
+  const overFree = !useGemini() && usage() + chars > FREE;
+  const overSpend = cost() > 25;
+  if ((overFree || overSpend) && !allowed) {
+    const body = overSpend
+      ? `Listening this month has used about $${cost().toFixed(0)} of Google credit (about $1.80 per hour with the narrator voice). Your Google free credit covers this until it runs out, after which your card would be charged.`
+      : 'This phone has sent about 1,000,000 characters to Google this month. Continuing costs about $30 per further million characters (roughly $1.70 per hour of listening).';
+    asking ||= ask('Monthly check', body, 'Continue this month', 'Stop').finally(() => { asking = null; });
     const ok = await asking;
-    if (!ok) throw Object.assign(new Error('Stopped at the free limit'), { code: 'limit' });
+    if (!ok) throw Object.assign(new Error('Stopped at the monthly limit'), { code: 'limit' });
     ls.set('allowOver', month());
+  }
+}
+// Route A: Cloud Text-to-Speech, Gemini-TTS model, MP3
+async function synthGemini(text, lang, model) {
+  const j = await gfetch('/text:synthesize', {
+    input: { prompt: NARRATOR[lang] || NARRATOR.en, text },
+    voice: { languageCode: lang === 'pl' ? 'pl-PL' : 'en-US', name: set.gvoices[lang] || 'Algieba', modelName: model },
+    audioConfig: { audioEncoding: 'MP3' }
+  });
+  addCost(text.length * (RATE[model] || 33e-6));
+  return b64ToBlob(j.audioContent, 'audio/mpeg');
+}
+// Route B: Gemini API (AI Studio key), returns raw 24 kHz PCM which we wrap as WAV
+function pcmToWav(b64, rate) {
+  const bin = atob(b64), n = bin.length, buf = new ArrayBuffer(44 + n), v = new DataView(buf);
+  const w = (o, str) => { for (let i = 0; i < str.length; i++) v.setUint8(o + i, str.charCodeAt(i)); };
+  w(0, 'RIFF'); v.setUint32(4, 36 + n, true); w(8, 'WAVE'); w(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); w(36, 'data'); v.setUint32(40, n, true);
+  const u = new Uint8Array(buf, 44); for (let i = 0; i < n; i++) u[i] = bin.charCodeAt(i);
+  return new Blob([buf], { type: 'audio/wav' });
+}
+async function synthStudio(text, lang, model) {
+  const key = ls.get('gkey', '');
+  if (!key) throw Object.assign(new Error('No Gemini API key'), { code: 'nokey' });
+  const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 150000);
+  let r;
+  try {
+    r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(key)}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: ctl.signal,
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: (NARRATOR[lang] || NARRATOR.en) + '\n\n' + (lang === 'pl' ? 'TEKST DO PRZECZYTANIA:' : 'TEXT TO READ:') + '\n' + text }] }],
+        generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: set.gvoices[lang] || 'Algieba' } } } }
+      })
+    });
+  } finally { clearTimeout(to); }
+  if (!r.ok) { let msg = 'HTTP ' + r.status; try { const j = await r.json(); msg = (j.error && j.error.message) || msg; } catch {} throw Object.assign(new Error(msg), { code: r.status }); }
+  const j = await r.json();
+  const part = j.candidates && j.candidates[0] && j.candidates[0].content && (j.candidates[0].content.parts || []).find(p => p.inlineData);
+  if (!part) throw Object.assign(new Error('No audio returned'), { code: 400 });
+  const m = /rate=(\d+)/.exec(part.inlineData.mimeType || ''); 
+  addCost(text.length * (model.includes('pro') ? 33e-6 : 17e-6));
+  return pcmToWav(part.inlineData.data, m ? +m[1] : 24000);
+}
+const refused = err => err.code === 400 || err.code === 401 || err.code === 403 || err.code === 404 || err.code === 'nokey';
+async function narrate(text, lang) {
+  const pref = set.gmodel.includes('pro');
+  let last;
+  if (!routeAFail) {
+    for (const m of pref ? ['gemini-2.5-pro-tts', 'gemini-2.5-flash-tts'] : ['gemini-2.5-flash-tts', 'gemini-2.5-pro-tts']) {
+      try { return await synthGemini(text, lang, m); }
+      catch (err) { last = err; if (!refused(err)) throw err; }
+    }
+    routeAFail = String(last && last.message); ls.set('gfailA', routeAFail);
+  }
+  if (ls.get('gkey', '')) {
+    for (const m of pref ? ['gemini-2.5-pro-preview-tts', 'gemini-3.1-flash-tts-preview', 'gemini-2.5-flash-preview-tts'] : ['gemini-3.1-flash-tts-preview', 'gemini-2.5-flash-preview-tts', 'gemini-2.5-pro-preview-tts']) {
+      try { return await synthStudio(text, lang, m); }
+      catch (err) { last = err; if (!refused(err)) throw err; }
+    }
+  }
+  throw Object.assign(new Error(routeAFail || (last && last.message) || 'not available'), { code: 'gemini' });
+}
+async function synth(text, lang) {
+  await guard(text.length);
+  if (useGemini()) {
+    try { return await narrate(text, lang); }
+    catch (err) {
+      if (err.code !== 'gemini') throw err;
+      // narrator not available with these keys: remember why, use the HD voice so playback never stops
+      gemFail = err.message; ls.set('gfail', gemFail);
+      status('Narrator voice not available, using HD voice. See Settings.');
+      if (P.book) renderChunk();
+    }
   }
   const j = await gfetch('/text:synthesize', { input: { text }, voice: voiceFor(lang), audioConfig: { audioEncoding: 'MP3' } });
   addUsage(text.length);
@@ -304,7 +487,7 @@ $('#file').addEventListener('change', async e => {
   if (!f) return;
   const busy = $('#busy'); busy.classList.remove('hidden'); $('#busyT').textContent = 'Reading “' + f.name + '”…'; $('#busyBar').style.width = '0';
   try {
-    const { pages, title } = await extract(f, p => { $('#busyBar').style.width = (p * 100).toFixed(0) + '%'; });
+    const { pages, title, toc } = await extract(f, p => { $('#busyBar').style.width = (p * 100).toFixed(0) + '%'; });
     const paras = clean(pages);
     const chars = paras.reduce((n, p) => n + p.t.length, 0);
     busy.classList.add('hidden');
@@ -313,8 +496,9 @@ $('#file').addEventListener('change', async e => {
       return;
     }
     const name = f.name.replace(/\.pdf$/i, '').replace(/_+/g, ' ').trim();
+    const chunks = chunkify(paras, new Set(toc.map(c => c.page)));
     const b = { id: 'b' + Date.now().toString(36), title: (title && title.length > 3 && !/untitled|microsoft word|^document/i.test(title)) ? title : name,
-      lang: detectLang(paras), pages: pages.length, chunks: chunkify(paras), chars, added: Date.now() };
+      lang: detectLang(paras), pages: pages.length, chunks, chars, added: Date.now(), ...chapters(toc, chunks) };
     await books.put(b);
     renderLib();
     openBook(b.id, true);
@@ -351,12 +535,15 @@ function renderChunk() {
   $('#pText').scrollTop = 0;
   $('#seek').max = b.chunks.length - 1; $('#seek').value = P.i;
   const done = P.i / b.chunks.length;
+  const ch = chapterAt(b, P.i);
+  $('#pChap').textContent = ch ? ch.t : '';
+  $('#chapBtn').classList.toggle('hidden', !(b.toc && b.toc.length));
   $('#pMeta').textContent = `Page ${c ? c.p : b.pages} of ${b.pages} · ${Math.round(done * 100)}% · about ${fmtH(b.chars * (1 - done) / 15)} left`;
   $('#langChip').textContent = b.lang === 'pl' ? 'Polski' : 'English';
-  $('#voiceChip').textContent = P.engine === 'google' ? label(voiceFor(b.lang).name) : 'iPhone voice';
+  $('#voiceChip').textContent = P.engine === 'google' ? voiceLabel(b.lang) : 'iPhone voice';
   if ('mediaSession' in navigator) {
     try {
-      navigator.mediaSession.metadata = new MediaMetadata({ title: b.title, artist: `Page ${c ? c.p : ''} · ${Math.round(done * 100)}%`, album: 'Lektor',
+      navigator.mediaSession.metadata = new MediaMetadata({ title: ch ? ch.t : b.title, artist: b.title, album: `Lektor · ${Math.round(done * 100)}%`,
         artwork: [{ src: 'icon-512.png', sizes: '512x512', type: 'image/png' }, { src: 'icon-192.png', sizes: '192x192', type: 'image/png' }] });
     } catch {}
   }
@@ -367,7 +554,7 @@ async function openBook(id, autoplay) {
   const b = await books.get(id); if (!b) return;
   P.urls.forEach(u => URL.revokeObjectURL(u)); P.urls.clear(); P.pending.clear();
   P.book = b;
-  const pos = ls.get('pos:' + id, { i: 0, t: 0 });
+  const pos = ls.get('pos:' + id, { i: b.start || 0, t: 0 });
   P.i = Math.min(pos.i || 0, b.chunks.length - 1); P.devSent = 0;
   P.engine = set.key ? 'google' : 'device';
   $('#lib').classList.add('hidden'); $('#player').classList.remove('hidden');
@@ -381,7 +568,7 @@ function closeBook() {
   renderLib();
 }
 
-function ckey(i) { return `${P.book.id}:${i}:${voiceFor(P.book.lang).name}`; }
+function ckey(i) { return `${P.book.id}:${i}:${voiceId(P.book.lang)}`; }
 function getUrl(i) {
   if (P.urls.has(i)) return Promise.resolve(P.urls.get(i));
   if (P.pending.has(i)) return P.pending.get(i);
@@ -396,7 +583,7 @@ function getUrl(i) {
           await sleep(1500 * tries);
         }
       }
-      acache.put(k, blob); trimCache(b.id + ':');
+      acache.put(`${b.id}:${i}:${voiceId(b.lang)}`, blob); trimCache(b.id + ':');
     }
     const url = URL.createObjectURL(blob);
     if (P.book === b) P.urls.set(i, url);
@@ -425,7 +612,7 @@ async function play(t) {
   if (P.engine === 'device') return devPlay();
   const gen = ++P.gen, i = P.i;
   P.playing = true; setPlayIcon(true);
-  if (!P.urls.has(i)) status('Preparing voice…');
+  if (!P.urls.has(i)) status(useGemini() ? 'Narrator is preparing the next part…' : 'Preparing voice…');
   let url;
   try { url = await getUrl(i); }
   catch (err) {
@@ -531,8 +718,28 @@ function playPause() {
 $('#play').onclick = playPause;
 $('#b15').onclick = () => skip(-15);
 $('#f30').onclick = () => skip(30);
-$('#prev').onclick = () => go(P.i - 1);
-$('#next').onclick = () => go(P.i + 1);
+function chapterJump(dir) {
+  const b = P.book; if (!b) return;
+  const list = (b.toc || []).filter(c => !c.junk);
+  if (!list.length) return go(P.i + dir);
+  const starts = [...new Set(list.map(c => c.i))].sort((x, y) => x - y);
+  if (dir > 0) { const n = starts.find(i => i > P.i); go(n ?? P.i + 1); return; }
+  const curStart = [...starts].reverse().find(i => i <= P.i);
+  const playedInto = P.engine === 'google' ? audio.currentTime : 0;
+  if (curStart != null && (P.i > curStart || playedInto > 8)) return go(curStart);
+  const prev = [...starts].reverse().find(i => i < P.i);
+  go(prev ?? 0);
+}
+$('#prev').onclick = () => chapterJump(-1);
+$('#next').onclick = () => chapterJump(1);
+$('#chapBtn').onclick = () => {
+  const b = P.book; const cur = chapterAt(b, P.i);
+  $('#chapList').innerHTML = (b.toc || []).filter(c => !c.junk).map((c, k) => `<button class="chap${cur && c.i === cur.i && c.t === cur.t ? ' on' : ''}" data-i="${c.i}" style="padding-left:${12 + (c.lvl - 1) * 16}px">${esc(c.t)}</button>`).join('');
+  $('#chaps').showModal();
+  const on = $('#chapList .on'); if (on) on.scrollIntoView({ block: 'center' });
+};
+$('#chapList').onclick = e => { const btn = e.target.closest('[data-i]'); if (!btn) return; $('#chaps').close(); P.playing = P.playing || true; go(+btn.dataset.i); };
+$('#chapClose').onclick = () => $('#chaps').close();
 $('#back').onclick = closeBook;
 $('#seek').oninput = e => { const b = P.book, i = +e.target.value, c = b.chunks[i]; $('#pMeta').textContent = `Jump to page ${c.p} of ${b.pages} · ${Math.round(i / b.chunks.length * 100)}%`; };
 $('#seek').onchange = e => go(+e.target.value);
@@ -557,14 +764,19 @@ if ('mediaSession' in navigator) {
   h('pause', () => { if (P.playing) pause(); });
   h('seekbackward', () => skip(-15));
   h('seekforward', () => skip(30));
-  h('previoustrack', () => go(P.i - 1));
-  h('nexttrack', () => go(P.i + 1));
+  h('previoustrack', () => chapterJump(-1));
+  h('nexttrack', () => chapterJump(1));
 }
 document.addEventListener('visibilitychange', () => { if (document.hidden) savePos(); });
 window.addEventListener('pagehide', () => savePos());
 
 /* ---------- settings ---------- */
 function fillVoiceSelect(sel, lang) {
+  if (set.engine === 'gemini') {
+    const cur = set.gvoices[lang];
+    sel.innerHTML = GEMINI_VOICES.map(([n, d]) => `<option value="${n}"${n === cur ? ' selected' : ''}>${n} · ${d}</option>`).join('');
+    return;
+  }
   const list = voiceList[lang] || [];
   const cur = voiceFor(lang).name;
   sel.innerHTML = list.length
@@ -573,27 +785,49 @@ function fillVoiceSelect(sel, lang) {
 }
 function renderUsage() {
   const u = usage();
-  $('#usage').textContent = `${u.toLocaleString('en-US')} of 1,000,000 (${Math.round(u / FREE * 100)}%)`;
+  $('#usage').textContent = `About $${cost().toFixed(2)} of narrator audio this month (paid from your Google credit) · HD voice: ${u.toLocaleString('en-US')} of 1,000,000 free characters`;
+}
+function renderEngine() {
+  const g = set.engine === 'gemini';
+  $('#eng').value = set.engine; $('#gmodel').value = set.gmodel;
+  $('#gmodelRow').classList.toggle('hidden', !g);
+  $('#gstate').classList.toggle('hidden', !(g && gemFail));
+  $('#gstateT').textContent = gemFail ? 'The narrator voice did not work with your key, so Lektor is using the HD voice. Google said: ' + gemFail : '';
+  fillVoiceSelect($('#vEn'), 'en'); fillVoiceSelect($('#vPl'), 'pl');
 }
 function openSettings() {
-  $('#key').value = set.key;
-  fillVoiceSelect($('#vEn'), 'en'); fillVoiceSelect($('#vPl'), 'pl');
+  $('#key').value = set.key; $('#gkey').value = ls.get('gkey', '');
+  renderEngine();
   $('#ahead').value = String(set.ahead); renderUsage();
   $('#keyNote').textContent = 'Stored only on this phone.';
   $('#set').showModal();
 }
 $('#openSet').onclick = openSettings; $('#openSet2').onclick = openSettings; $('#bannerSet').onclick = openSettings;
 $('#testKey').onclick = async () => {
-  ls.set('key', $('#key').value.trim());
+  ls.set('key', $('#key').value.trim()); ls.set('gkey', $('#gkey').value.trim());
   $('#keyNote').textContent = 'Checking…';
-  try {
-    await loadVoices();
-    fillVoiceSelect($('#vEn'), 'en'); fillVoiceSelect($('#vPl'), 'pl');
-    $('#keyNote').textContent = `Key works: ${voiceList.en.length} English and ${voiceList.pl.length} Polish voices. Tap ▶ to hear one.`;
-  } catch (err) { $('#keyNote').textContent = 'Key problem: ' + err.message; }
+  let msg = '';
+  try { await loadVoices(); msg = `Key works for the HD voice (${voiceList.en.length} English, ${voiceList.pl.length} Polish).`; }
+  catch (err) { msg = 'Cloud key problem: ' + err.message + '.'; }
+  if (set.engine === 'gemini') {
+    $('#keyNote').textContent = msg + ' Checking the narrator voice…';
+    gemFail = ''; ls.set('gfail', ''); routeAFail = ''; ls.set('gfailA', '');
+    try { await narrate('Test.', 'en'); msg += ' Narrator voice works. Tap ▶ to hear it.'; }
+    catch (err) { gemFail = err.message; ls.set('gfail', gemFail); msg += ' Narrator voice is NOT available yet (see below).'; }
+  }
+  $('#keyNote').textContent = msg;
+  renderEngine(); renderUsage();
 };
 $('#key').addEventListener('change', () => ls.set('key', $('#key').value.trim()));
-const pickVoice = (lang, name) => { if (!name) return; const v = set.voices; v[lang] = name; ls.set('voices', v); };
+$('#eng').onchange = e => { ls.set('engine', e.target.value); renderEngine(); };
+$('#gmodel').onchange = e => { ls.set('gmodel', e.target.value); };
+$('#gretry').onclick = () => $('#testKey').onclick();
+$('#gkey').addEventListener('change', () => ls.set('gkey', $('#gkey').value.trim()));
+const pickVoice = (lang, name) => {
+  if (!name) return;
+  if (set.engine === 'gemini') { const g = set.gvoices; g[lang] = name; ls.set('gvoices', g); return; }
+  const v = set.voices; v[lang] = name; ls.set('voices', v);
+};
 $('#vEn').onchange = e => pickVoice('en', e.target.value);
 $('#vPl').onchange = e => pickVoice('pl', e.target.value);
 $('#ahead').onchange = e => ls.set('ahead', +e.target.value);
@@ -603,18 +837,18 @@ document.querySelectorAll('[data-prev]').forEach(btn => btn.onclick = async () =
   ls.set('key', $('#key').value.trim());
   if (!set.key) { $('#keyNote').textContent = 'Paste your key and tap Test first.'; return; }
   btn.textContent = '…';
-  try { const blob = await synth(SAMPLE[lang], lang); preview.src = URL.createObjectURL(blob); await preview.play(); renderUsage(); }
+  try { const blob = await synth(SAMPLE[lang], lang); preview.src = URL.createObjectURL(blob); await preview.play(); renderUsage(); renderEngine(); }
   catch (err) { $('#keyNote').textContent = 'Preview failed: ' + err.message; }
   btn.textContent = '▶';
 });
 $('#clearCache').onclick = async () => { await acache.clear(); $('#keyNote').textContent = 'Saved audio cleared.'; };
 $('#closeSet').onclick = () => {
-  ls.set('key', $('#key').value.trim());
+  ls.set('key', $('#key').value.trim()); ls.set('gkey', $('#gkey').value.trim());
   $('#set').close();
   if (P.book) {
     const want = set.key ? 'google' : 'device';
     stopAll(); setPlayIcon(false);
-    P.engine = want; P.urls.clear(); renderChunk();
+    P.engine = want; P.urls.forEach(u => URL.revokeObjectURL(u)); P.urls.clear(); P.pending.clear(); renderChunk();
   }
   renderLib();
 };
