@@ -813,7 +813,7 @@ function renderUsage() {
 function renderEngine() {
   const g = set.engine === 'gemini';
   $('#eng').value = set.engine; $('#gmodel').value = set.gmodel;
-  $('#gmodelRow').classList.toggle('hidden', !g);
+  $('#gmodelRow').classList.toggle('hidden', !g); $('#gkeyRow').classList.toggle('hidden', !g);
   $('#gstate').classList.toggle('hidden', !(g && gemFail));
   $('#gstateT').textContent = gemFail ? 'The narrator voice did not work with your key, so Lektor is using the HD voice. Google said: ' + gemFail : '';
   fillVoiceSelect($('#vEn'), 'en'); fillVoiceSelect($('#vPl'), 'pl');
