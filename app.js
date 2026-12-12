@@ -354,7 +354,8 @@ const cost = () => ls.get('cost:' + month(), 0);
    Two routes to the narrator: (A) the Cloud Text-to-Speech key, (B) an optional Gemini API key from aistudio.google.com */
 let gemFail = ls.get('gfail', '');
 let routeAFail = ls.get('gfailA', '');
-const useGemini = () => set.engine === 'gemini' && !gemFail;
+const today = () => new Date().toLocaleDateString('en-CA');
+const useGemini = () => set.engine === 'gemini' && !gemFail && ls.get('gquota', '') !== today();
 function voiceLabel(lang) {
   if (useGemini()) return 'Narrator ' + set.gvoices[lang];
   return label(voiceFor(lang).name);
@@ -409,7 +410,13 @@ async function synthStudio(text, lang, model) {
       })
     });
   } finally { clearTimeout(to); }
-  if (!r.ok) { let msg = 'HTTP ' + r.status; try { const j = await r.json(); msg = (j.error && j.error.message) || msg; } catch {} throw Object.assign(new Error(msg), { code: r.status }); }
+  if (!r.ok) {
+    let msg = 'HTTP ' + r.status, raw = '';
+    try { const j = await r.json(); raw = JSON.stringify(j); msg = (j.error && j.error.message) || msg; } catch {}
+    // free tier: a daily limit means "come back tomorrow"; a per-minute limit means "wait a moment"
+    const code = r.status === 429 && /per.?day|PerDay|daily/i.test(msg + raw) ? 'quota-day' : r.status;
+    throw Object.assign(new Error(msg), { code });
+  }
   const j = await r.json();
   const part = j.candidates && j.candidates[0] && j.candidates[0].content && (j.candidates[0].content.parts || []).find(p => p.inlineData);
   if (!part) throw Object.assign(new Error('No audio returned'), { code: 400 });
@@ -417,7 +424,7 @@ async function synthStudio(text, lang, model) {
   addCost(text.length * (model.includes('2.5-pro') ? 33e-6 : 17e-6));
   return pcmToWav(part.inlineData.data, m ? +m[1] : 24000);
 }
-const refused = err => err.code === 400 || err.code === 401 || err.code === 403 || err.code === 404 || err.code === 'nokey';
+const refused = err => [400, 401, 402, 403, 404, 'nokey'].includes(err.code);
 async function narrate(text, lang) {
   const A = ['gemini-3.1-flash-tts-preview', 'gemini-2.5-pro-tts', 'gemini-2.5-flash-tts'];
   const orderA = [set.gmodel, ...A.filter(m => m !== set.gmodel)];
@@ -429,14 +436,15 @@ async function narrate(text, lang) {
     }
     routeAFail = String(last && last.message); ls.set('gfailA', routeAFail);
   }
-  let lastB = null;
+  let lastB = null, dayOut = 0;
   if (ls.get('gkey', '')) {
-    const B = set.gmodel.includes('2.5-pro') ? ['gemini-2.5-pro-preview-tts', 'gemini-3.1-flash-tts-preview', 'gemini-2.5-flash-preview-tts'] : ['gemini-3.1-flash-tts-preview', 'gemini-2.5-pro-preview-tts', 'gemini-2.5-flash-preview-tts'];
+    const B = set.gmodel.includes('2.5-pro') ? ['gemini-2.5-pro-preview-tts', 'gemini-3.1-flash-tts-preview', 'gemini-2.5-flash-preview-tts'] : ['gemini-3.1-flash-tts-preview', 'gemini-2.5-flash-preview-tts']; // both Flash models have a free tier
     for (const m of B) {
       try { return await synthStudio(text, lang, m); }
-      catch (err) { last = err; lastB = err; if (!refused(err)) throw err; }
+      catch (err) { last = err; lastB = err; if (err.code === 'quota-day') { dayOut++; continue; } if (!refused(err)) throw err; }
     }
   }
+  if (dayOut && lastB && lastB.code === 'quota-day') throw Object.assign(new Error('Free narrator limit reached for today'), { code: 'quota-day' });
   const why = lastB ? 'Your Gemini (AI Studio) key was refused: ' + lastB.message
     : /aiplatform|permission/i.test(routeAFail) ? 'Google does not let a plain Cloud key use the narrator voices.' : (routeAFail || 'not available');
   throw Object.assign(new Error(why), { code: 'gemini' });
@@ -446,6 +454,15 @@ async function synth(text, lang) {
   if (useGemini()) {
     try { return await narrate(text, lang); }
     catch (err) {
+      if (err.code === 'quota-day') {
+        // free daily allowance used up: plain HD voice until tomorrow, narrator comes back by itself
+        ls.set('gquota', today());
+        status('Free narrator time for today is used up. HD voice until tomorrow.');
+        if (P.book) renderChunk();
+        const j = await gfetch('/text:synthesize', { input: { text }, voice: voiceFor(lang), audioConfig: { audioEncoding: 'MP3' } });
+        addUsage(text.length);
+        return b64ToBlob(j.audioContent, 'audio/mpeg');
+      }
       if (err.code !== 'gemini') throw err;
       // narrator not available with these keys: remember why, use the HD voice so playback never stops
       gemFail = err.message; ls.set('gfail', gemFail);
@@ -600,7 +617,7 @@ function getUrl(i) {
         try { blob = await synth(b.chunks[i].t, b.lang); break; }
         catch (err) {
           if (err.code === 'limit' || err.code === 'nokey' || err.code === 400 || err.code === 403 || tries >= 4) throw err;
-          await sleep(1500 * tries);
+          await sleep((err.code === 429 ? 12000 : 1500) * tries); // per-minute limit: wait and retry
         }
       }
       acache.put(`${b.id}:${i}:${voiceId(b.lang)}`, blob); trimCache(b.id + ':');
@@ -626,7 +643,7 @@ function prefetch() {
       try { await getUrl(k); } catch { return; }
     }
   };
-  worker(); setTimeout(worker, 400); // two requests at a time keeps well ahead of playback
+  worker(); if (!(routeAFail && ls.get('gkey', ''))) setTimeout(worker, 400); // two at a time on paid keys, one at a time on the free tier
   for (const k of [...P.urls.keys()]) if (k < P.i - 2) { URL.revokeObjectURL(P.urls.get(k)); P.urls.delete(k); }
 }
 
@@ -834,9 +851,12 @@ $('#testKey').onclick = async () => {
   catch (err) { msg = 'Cloud key problem: ' + err.message + '.'; }
   if (set.engine === 'gemini') {
     $('#keyNote').textContent = msg + ' Checking the narrator voice…';
-    gemFail = ''; ls.set('gfail', ''); routeAFail = ''; ls.set('gfailA', '');
+    gemFail = ''; ls.set('gfail', ''); routeAFail = ''; ls.set('gfailA', ''); ls.set('gquota', '');
     try { await narrate('Test.', 'en'); msg += ' Narrator voice works. Tap ▶ to hear it.'; }
-    catch (err) { gemFail = err.message; ls.set('gfail', gemFail); msg += ' Narrator voice is NOT available yet (see below).'; }
+    catch (err) {
+      if (err.code === 'quota-day') { ls.set('gquota', today()); msg += ' Narrator key works, but today\'s free narrator time is used up. It comes back tomorrow; until then Lektor uses the HD voice.'; }
+      else { gemFail = err.message; ls.set('gfail', gemFail); msg += ' Narrator voice is NOT available yet (see below).'; }
+    }
   }
   $('#keyNote').textContent = msg;
   renderEngine(); renderUsage();
