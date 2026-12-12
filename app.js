@@ -429,14 +429,17 @@ async function narrate(text, lang) {
     }
     routeAFail = String(last && last.message); ls.set('gfailA', routeAFail);
   }
+  let lastB = null;
   if (ls.get('gkey', '')) {
     const B = set.gmodel.includes('2.5-pro') ? ['gemini-2.5-pro-preview-tts', 'gemini-3.1-flash-tts-preview', 'gemini-2.5-flash-preview-tts'] : ['gemini-3.1-flash-tts-preview', 'gemini-2.5-pro-preview-tts', 'gemini-2.5-flash-preview-tts'];
     for (const m of B) {
       try { return await synthStudio(text, lang, m); }
-      catch (err) { last = err; if (!refused(err)) throw err; }
+      catch (err) { last = err; lastB = err; if (!refused(err)) throw err; }
     }
   }
-  throw Object.assign(new Error(routeAFail || (last && last.message) || 'not available'), { code: 'gemini' });
+  const why = lastB ? 'Your Gemini (AI Studio) key was refused: ' + lastB.message
+    : /aiplatform|permission/i.test(routeAFail) ? 'Google does not let a plain Cloud key use the narrator voices.' : (routeAFail || 'not available');
+  throw Object.assign(new Error(why), { code: 'gemini' });
 }
 async function synth(text, lang) {
   await guard(text.length);
