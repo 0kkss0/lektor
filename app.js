@@ -490,7 +490,7 @@ function ask(title, body, yes, no) {
 /* ---------- library ---------- */
 async function renderLib() {
   const list = (await books.all()).sort((a, b) => (ls.get('pos:' + b.id, {}).at || b.added) - (ls.get('pos:' + a.id, {}).at || a.added));
-  $('#keyBanner').classList.toggle('hidden', !!set.key);
+  $('#keyBanner').classList.toggle('hidden', !!(set.key || ls.get('gkey', '')));
   const el = $('#books');
   if (!list.length) { el.innerHTML = '<div class="empty">Tap <b>Add PDF</b> and pick a book from Files. It starts reading right away.</div>'; return; }
   el.innerHTML = list.map(b => {
@@ -593,7 +593,7 @@ async function openBook(id, autoplay) {
   P.book = b;
   const pos = ls.get('pos:' + id, { i: b.start || 0, t: 0 });
   P.i = Math.min(pos.i || 0, b.chunks.length - 1); P.devSent = 0;
-  P.engine = set.key ? 'google' : 'device';
+  P.engine = (set.key || ls.get('gkey', '')) ? 'google' : 'device';
   $('#lib').classList.add('hidden'); $('#player').classList.remove('hidden');
   $('#pTitle').textContent = b.title;
   renderSpeeds(); renderChunk(); setPlayIcon(false); status('');
@@ -889,7 +889,7 @@ $('#closeSet').onclick = () => {
   ls.set('key', $('#key').value.trim()); ls.set('gkey', $('#gkey').value.trim());
   $('#set').close();
   if (P.book) {
-    const want = set.key ? 'google' : 'device';
+    const want = (set.key || ls.get('gkey', '')) ? 'google' : 'device';
     stopAll(); setPlayIcon(false);
     P.engine = want; P.urls.forEach(u => URL.revokeObjectURL(u)); P.urls.clear(); P.pending.clear(); renderChunk();
   }
